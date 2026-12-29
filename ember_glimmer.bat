@@ -46,6 +46,7 @@ rem VRAM degrades the hybrid KV (global layers fall back to mapped host RAM), wh
 rem decode ~10x slower at long contexts. Wait for the card, abort if it never frees.
 set "MIN_FREE=%EMBER_MIN_FREE_MIB%"
 if not defined MIN_FREE set "MIN_FREE=13000"
+echo %MIN_FREE%| findstr /r "^[0-9][0-9]*$" >nul || set "MIN_FREE=13000"
 set "WAITED=0"
 :wait_vram
 set "FREE="
