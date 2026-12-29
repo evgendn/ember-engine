@@ -49,7 +49,8 @@ if not defined MIN_FREE set "MIN_FREE=13000"
 set "WAITED=0"
 :wait_vram
 set "FREE="
-for /f "tokens=1" %%f in ('nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits') do set "FREE=%%f"
+nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits > "%TEMP%\ember_vram.txt" 2>nul
+set /p FREE=<"%TEMP%\ember_vram.txt"
 echo %FREE%| findstr /r "^[0-9][0-9]*$" >nul || set "FREE="
 if not defined FREE (
     echo [ember] nvidia-smi free-VRAM query failed; skipping VRAM guard.
