@@ -966,6 +966,12 @@ struct GlimmerRunner {
         cudaStreamSynchronize(stream);
     }
 
+    size_t pool_bytes() const {
+        size_t t = 0;
+        for (const auto& s : snaps) t += snapshot_bytes(s);
+        return t;
+    }
+
     static size_t snapshot_bytes(const PrefixSnapshot& snap) {
         return snap.tokens.size() * sizeof(int32_t)
              + snap.swa_k.size() * sizeof(half) + snap.swa_v.size() * sizeof(half)
@@ -1845,6 +1851,9 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            std::fprintf(stderr, "[GLIMMER-POOL] prompt=%zu entries=%zu %.0f MiB\n",
+                         prompt.size(), runner.snaps.size(),
+                         (double)runner.pool_bytes() / (1024.0 * 1024.0));
             size_t img_cursor = 0;
             size_t pi = runner.try_restore_prefix(prompt, img_cursor);
             if (pi == 0) runner.reset();
@@ -1883,6 +1892,8 @@ int main(int argc, char** argv) {
             int n_gen = 0, n_rounds = 0, sum_acc = 0;
 
             if (runner.use_df) {
+                auto t_ck = std::chrono::steady_clock::now();
+                int rc_ck = 0;
                 while (n_gen < max_new) {
                     if (runner.is_stop(next_tok) || commands.cancelled()) break;
                     if (n_gen == 0) {
@@ -1900,6 +1911,15 @@ int main(int argc, char** argv) {
                     for (int k = 0; k < n_acc; ++k) executed.push_back(acc[k]);
                     ++n_rounds;
                     sum_acc += n_acc;
+                    if (++rc_ck == 32) { // per-round decode timing: isolates cache misses (TTFT) from decode cost
+                        double dt_ck = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_ck).count();
+                        std::fprintf(stderr,
+                                     "[GLIMMER-TIME] 32 rounds in %.2f s (%.1f ms/round) pos=%d pool=%zu entries %.0f MiB\n",
+                                     dt_ck, dt_ck * 1000.0 / 32, runner.pos, runner.snaps.size(),
+                                     (double)runner.pool_bytes() / (1024.0 * 1024.0));
+                        t_ck = std::chrono::steady_clock::now();
+                        rc_ck = 0;
+                    }
 
                     bool hit_eos = false;
                     for (int k = 0; k < n_acc && n_gen < max_new; ++k) {
