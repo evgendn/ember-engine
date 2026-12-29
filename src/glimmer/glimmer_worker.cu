@@ -32,6 +32,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ember::glimmer {
@@ -262,7 +263,12 @@ struct GlimmerRunner {
         std::vector<uint8_t>     df_kv;
         int                      df_min_pos = 0;
     };
-    PrefixSnapshot snap_prefill, snap_postgen;
+    // Prefix snapshot pool (host RAM, LRU, byte-budgeted): one entry per
+    // distinct prompt prefix. Alternating sessions no longer evict each
+    // other's KV on every request (previously: two fixed slots, always
+    // overwritten by the next request).
+    std::vector<PrefixSnapshot> snaps;
+    size_t snap_budget_bytes = 8ull << 30; // EMBER_SNAP_BUDGET_MIB, default 8 GiB
 
     void clear_images() {
         pending_img_hashes.clear();
@@ -454,6 +460,10 @@ struct GlimmerRunner {
         if (const char* lr = std::getenv("EMBER_DF_LM_RESCORE")) df_lm_rescore = std::max(0, std::min(32, std::atoi(lr)));
         if (const char* sg = std::getenv("EMBER_SPLIT_GU")) split_gu_override = std::max(0, std::min(kMaxSplitGu, std::atoi(sg)));
         if (const char* fa = std::getenv("EMBER_ATTN_FAST")) fast_attn = (fa[0] != '0');
+        if (const char* sb = std::getenv("EMBER_SNAP_BUDGET_MIB")) {
+            int mib = std::atoi(sb);
+            if (mib > 0) snap_budget_bytes = (size_t)mib << 20;
+        }
 
         std::string df_path;
         const char* df_env = std::getenv("EMBER_DFLASH2");
@@ -956,8 +966,14 @@ struct GlimmerRunner {
         cudaStreamSynchronize(stream);
     }
 
-    void save_snapshot(PrefixSnapshot& snap, const std::vector<int32_t>& tokens) {
-        if (pos <= 0 || tokens.empty()) return;
+    static size_t snapshot_bytes(const PrefixSnapshot& snap) {
+        return snap.tokens.size() * sizeof(int32_t)
+             + snap.swa_k.size() * sizeof(half) + snap.swa_v.size() * sizeof(half)
+             + snap.full.size() + snap.df_kv.size();
+    }
+
+    // Copy the current device KV state into `snap` (the caller owns `snap`).
+    void fill_snapshot(PrefixSnapshot& snap, const std::vector<int32_t>& tokens) {
         cudaStreamSynchronize(stream);
         snap.tokens     = tokens;
         snap.img_hashes = img_hashes_in_prefix(tokens);
@@ -980,45 +996,73 @@ struct GlimmerRunner {
         }
     }
 
+    void save_snapshot(const std::vector<int32_t>& tokens) {
+        if (pos <= 0 || tokens.empty()) return;
+        for (auto it = snaps.begin(); it != snaps.end(); ++it) {
+            if (it->tokens == tokens) { // same prefix saved again: refresh in place
+                fill_snapshot(*it, tokens);
+                PrefixSnapshot used = std::move(*it);
+                snaps.erase(it);
+                snaps.push_back(std::move(used)); // mark most-recently-used
+                return;
+            }
+        }
+        snaps.emplace_back();
+        fill_snapshot(snaps.back(), tokens);
+        size_t total = 0;
+        for (const auto& s : snaps) total += snapshot_bytes(s);
+        while (snaps.size() > 1 && total > snap_budget_bytes) { // evict LRU (front)
+            total -= snapshot_bytes(snaps.front());
+            snaps.erase(snaps.begin());
+        }
+    }
+
     size_t try_restore_prefix(const std::vector<int32_t>& prompt, size_t& img_rows_done) {
         img_rows_done = 0;
-        const PrefixSnapshot* best = nullptr;
+        size_t best_idx = snaps.size(); // snaps.size() == no match
         size_t best_len = 0;
-        for (const PrefixSnapshot* cand : {&snap_postgen, &snap_prefill}) {
-            if (cand->pos <= 0 || cand->tokens.size() >= prompt.size()) continue;
+        for (size_t i = 0; i < snaps.size(); ++i) {
+            const PrefixSnapshot& cand = snaps[i];
+            if (cand.pos <= 0 || cand.tokens.size() >= prompt.size()) continue;
             size_t pads = 0;
-            for (int32_t t : cand->tokens) if (t == kImagePatchTok) ++pads;
-            if (cand->img_hashes.size() > pending_img_hashes.size()) continue;
+            for (int32_t t : cand.tokens) if (t == kImagePatchTok) ++pads;
+            if (cand.img_hashes.size() > pending_img_hashes.size()) continue;
             size_t rows = 0;
             bool img_ok = true;
-            for (size_t k = 0; k < cand->img_hashes.size(); ++k) {
-                if (cand->img_hashes[k] != pending_img_hashes[k]) { img_ok = false; break; }
+            for (size_t k = 0; k < cand.img_hashes.size(); ++k) {
+                if (cand.img_hashes[k] != pending_img_hashes[k]) { img_ok = false; break; }
                 rows += pending_img_ntoks[k];
             }
             if (!img_ok || rows != pads) continue;
-            size_t n = cand->tokens.size();
-            if (std::equal(cand->tokens.begin(), cand->tokens.end(), prompt.begin())) {
-                if (n > best_len) { best = cand; best_len = n; }
+            size_t n = cand.tokens.size();
+            if (std::equal(cand.tokens.begin(), cand.tokens.end(), prompt.begin())) {
+                if (n > best_len) { best_idx = i; best_len = n; }
             }
         }
-        if (!best || best_len < 32) return 0;
-        for (size_t k = 0; k < best->img_hashes.size(); ++k) img_rows_done += pending_img_ntoks[k];
+        if (best_idx == snaps.size() || best_len < 32) return 0;
+        const PrefixSnapshot& best = snaps[best_idx];
+        for (size_t k = 0; k < best.img_hashes.size(); ++k) img_rows_done += pending_img_ntoks[k];
 
         cudaStreamSynchronize(stream); // copy_full writes mapped host memory directly
-        pos = best->pos;
+        pos = best.pos;
         round_queued = false;
         cudaMemcpyAsync(d_pos, &pos, sizeof(int), cudaMemcpyHostToDevice, stream);
 
         const size_t swa_n = (size_t)kSwaLayers * kSwaRing * kKvHeads * kHeadDim;
-        cudaMemcpyAsync(kv.d_swa_k, best->swa_k.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
-        cudaMemcpyAsync(kv.d_swa_v, best->swa_v.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(kv.d_swa_k, best.swa_k.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
+        cudaMemcpyAsync(kv.d_swa_v, best.swa_v.data(), swa_n * sizeof(half), cudaMemcpyHostToDevice, stream);
 
-        kv.copy_full(const_cast<uint8_t*>(best->full.data()), pos, false, stream);
-        if (use_df && !best->df_kv.empty()) {
+        kv.copy_full(const_cast<uint8_t*>(best.full.data()), pos, false, stream);
+        if (use_df && !best.df_kv.empty()) {
             for (int i = 0; i < kDfLayers; ++i)
-                cudaMemcpyAsync(df.L[i].kv, best->df_kv.data() + i * kDfKvBytes, kDfKvBytes, cudaMemcpyHostToDevice, stream);
-            df.set_min_pos(best->df_min_pos, stream);
+                cudaMemcpyAsync(df.L[i].kv, best.df_kv.data() + i * kDfKvBytes, kDfKvBytes, cudaMemcpyHostToDevice, stream);
+            df.set_min_pos(best.df_min_pos, stream);
         }
+        // Mark most-recently-used (move to back; LRU eviction drops from front).
+        PrefixSnapshot used = std::move(snaps[best_idx]);
+        snaps.erase(snaps.begin() + (ptrdiff_t)best_idx);
+        snaps.push_back(std::move(used));
+        std::fprintf(stderr, "[GLIMMER] prefix restore: %zu tok from pool (%zu entries)\n", best_len, snaps.size());
         return best_len;
     }
 
@@ -1063,7 +1107,7 @@ struct GlimmerRunner {
         // (uses original prompt IDs with kImagePatchTok so multi-turn prefix cache matches!)
         if (pi >= 64) {
             std::vector<int32_t> pfx(prompt.begin(), prompt.begin() + pi);
-            save_snapshot(snap_prefill, pfx);
+            save_snapshot(pfx);
         }
 
         if (!use_df || total - pi != 2) {
@@ -1688,8 +1732,7 @@ int main(int argc, char** argv) {
                 ref_name = refp;
             }
 
-            runner.snap_prefill = {};
-            runner.snap_postgen = {};
+            runner.snaps.clear();
             runner.reset();
 
             double kl_sum = 0.0, nll_sum = 0.0;
@@ -1901,7 +1944,7 @@ int main(int argc, char** argv) {
 
             auto g1 = std::chrono::steady_clock::now();
             double sec = std::chrono::duration<double>(g1 - g0).count();
-            if (executed.size() >= 64) runner.save_snapshot(runner.snap_postgen, executed);
+            if (executed.size() >= 64) runner.save_snapshot(executed);
             std::printf("DONE %d %.2f (rounds=%d avg_acc=%.2f)\n",
                         n_gen, n_gen / (sec + 1e-9), n_rounds,
                         n_rounds ? (double)sum_acc / n_rounds : 1.0);
