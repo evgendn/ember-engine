@@ -673,12 +673,24 @@ class ImageError(Exception):
     """An image in the request cannot be used. Sent to the client as HTTP 400."""
 
 
+def _common_prefix_len(a: list[int], b: list[int]) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
 class GlimmerWorkerBridge:
     def __init__(self, worker_exe: str, model_dir: str, max_ctx: int):
         self.lock = threading.Lock()
         self.req_lock = threading.Lock()
         self.args = (worker_exe, model_dir, max_ctx)
         self.max_ctx = max_ctx
+        # Diagnostic only: last prompt served, to log whether the worker's
+        # single-entry prefix cache can still reuse it (read under req_lock).
+        self._prev_prompt_ids: list[int] | None = None
+        self._prev_effort: str | None = None
         self._launch()
 
     def clear_images(self):
@@ -1063,7 +1075,35 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                     f"top_k={top_k} effort={reasoning_effort} tools={len(tools or [])} imgs={n_imgs}",
                     flush=True,
                 )
-
+                # Single-entry prefix cache: the worker can only reuse the
+                # *previous* prompt's KV, and only if the new prompt extends
+                # it. Log the common prefix so cache eviction (multi-session
+                # thrash) is visible instead of looking like a hang.
+                prev = worker._prev_prompt_ids
+                if prev is None:
+                    print("[CACHE] first request; no previous prompt to reuse", flush=True)
+                else:
+                    common = _common_prefix_len(prev, prompt_ids)
+                    if common == len(prev):
+                        print(f"[CACHE] prefix reuse: previous prompt fully extended ({common} tok)", flush=True)
+                    elif common == 0:
+                        print(
+                            f"[CACHE] EVICT: no shared prefix with previous prompt "
+                            f"(prev={len(prev)} tok, new={len(prompt_ids)} tok) -> full prefill",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[CACHE] partial: {common} tok shared with previous prompt "
+                            f"(prev={len(prev)} tok, new={len(prompt_ids)} tok)",
+                            flush=True,
+                        )
+                if worker._prev_effort is not None and worker._prev_effort != reasoning_effort:
+                    print(
+                        f"[CACHE] effort changed {worker._prev_effort} -> {reasoning_effort}: "
+                        "reasoning strength sits in the system prefix, so the previous KV is unusable",
+                        flush=True,
+                    )
                 room = worker.max_ctx - len(prompt_ids) - CTX_RESERVE
                 if room < 1:
                     self._send_json(400, {"error": {
@@ -1072,6 +1112,10 @@ def make_handler(tok: GlimmerBpeTokenizer, worker: GlimmerWorkerBridge, model_id
                         "code": "context_length_exceeded",
                     }})
                     return
+                # Only prompts the worker actually serves may become the
+                # "previous prompt" for the next [CACHE] comparison.
+                worker._prev_prompt_ids = prompt_ids
+                worker._prev_effort = reasoning_effort
                 max_tokens = min(max_tokens, room)  # so running out of context also counts as "length"
 
                 cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
