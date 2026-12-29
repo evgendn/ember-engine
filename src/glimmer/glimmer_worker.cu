@@ -268,7 +268,7 @@ struct GlimmerRunner {
     // other's KV on every request (previously: two fixed slots, always
     // overwritten by the next request).
     std::vector<PrefixSnapshot> snaps;
-    size_t snap_budget_bytes = 8ull << 30; // EMBER_SNAP_BUDGET_MIB, default 8 GiB
+    size_t snap_budget_bytes = 4ull << 30; // EMBER_SNAP_BUDGET_MIB, default 4 GiB
 
     void clear_images() {
         pending_img_hashes.clear();
@@ -462,7 +462,7 @@ struct GlimmerRunner {
         if (const char* fa = std::getenv("EMBER_ATTN_FAST")) fast_attn = (fa[0] != '0');
         if (const char* sb = std::getenv("EMBER_SNAP_BUDGET_MIB")) {
             int mib = std::atoi(sb);
-            if (mib > 0) snap_budget_bytes = (size_t)mib << 20;
+            if (mib >= 0) snap_budget_bytes = (size_t)mib << 20; // 0 = keep one snapshot (upstream-like)
         }
 
         std::string df_path;
