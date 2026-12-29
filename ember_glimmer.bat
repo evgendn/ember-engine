@@ -40,5 +40,32 @@ if not exist "%MODEL_DIR%\config.json" (
     pause & exit /b 1
 )
 
+rem VRAM guard: WDDM frees a killed engine's VRAM asynchronously, and a second engine
+rem (basalt, another glimmer_worker) may still hold the card. Starting with little free
+rem VRAM degrades the hybrid KV (global layers fall back to mapped host RAM), which makes
+rem decode ~10x slower at long contexts. Wait for the card, abort if it never frees.
+set "MIN_FREE=%EMBER_MIN_FREE_MIB%"
+if not defined MIN_FREE set "MIN_FREE=13000"
+set "WAITED=0"
+:wait_vram
+set "FREE="
+for /f "tokens=1" %%f in ('nvidia-smi --query-gpu memory.free --format csv,noheader,nounits 2^>nul') do set "FREE=%%f"
+if not defined FREE (
+    echo [ember] nvidia-smi unavailable; skipping VRAM guard.
+    goto vram_ok
+)
+if %FREE% GEQ %MIN_FREE% goto vram_ok
+if %WAITED% GEQ 120 (
+    echo [ember] Not enough free VRAM: %FREE% MiB, need %MIN_FREE% MiB.
+    echo [ember] Stop other engines ^(basalt / glimmer_worker^) or close GPU-heavy apps, then retry.
+    echo [ember] Override the threshold with EMBER_MIN_FREE_MIB.
+    pause & exit /b 1
+)
+timeout /t 3 /nobreak >nul 2>&1
+set /a WAITED+=3
+goto wait_vram
+:vram_ok
+echo [ember] Free VRAM: %FREE% MiB
+
 echo Starting Ember Engine v2.2.0 (Ember-Glimmer-1.5-30B, ctx=%CTX%) on http://127.0.0.1:%EMBER_GLIMMER_PORT%/v1 ...
 python "%SERVE%" --model "%MODEL_DIR%" --worker "%WORKER%" --max-context %CTX% --port %EMBER_GLIMMER_PORT% --bind 127.0.0.1
